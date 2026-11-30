@@ -1,10 +1,12 @@
 'use client';
 
 /**
- * Factures PAVA — résumé du mois + export Excel/PDF pro.
+ * Factures PAVA — résumé du mois + export Excel/PDF pro + envoi Outlook (.eml).
  * PDF : en-tête + logo Flow, tableaux synthèse (par famille + sommaire),
  * graphes, détail des lignes.
  * Excel : Synthèse, Price Plan, Détails, Anomalies, Lignes recalculées.
+ * Envoi : brouillon Outlook (.eml) avec la facture Excel jointe et le résumé
+ * (logo ACX Flow, KPI, barres par famille, sommaire) dans le corps du mail.
  */
 
 import { useMemo, useState, useSyncExternalStore } from 'react';
@@ -35,6 +37,99 @@ const COULEURS: Record<string, string> = {
 /** Format nombre avec espace simple (évite le "/" de certains rendus). */
 function fmt(n: number) {
   return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+}
+
+// ─── Envoi facture : helpers .eml (brouillon Outlook, comme VDM) ───
+
+/** Blob → base64 (sans préfixe data:). */
+function blobVersBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1] || '');
+    r.onerror = reject;
+    r.readAsDataURL(blob);
+  });
+}
+
+/** Chaîne UTF-8 → base64 (btoa ne gère pas les accents). */
+function utf8VersBase64(s: string): string {
+  const bytes = new TextEncoder().encode(s);
+  let binaire = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binaire += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binaire);
+}
+
+/** Objet de mail encodé RFC 2047 si non-ASCII (sinon les accents sont corrompus dans Outlook). */
+function encoderSujet(s: string): string {
+  return /^[\x20-\x7E]*$/.test(s) ? s : `=?UTF-8?B?${utf8VersBase64(s)}?=`;
+}
+
+/** Logo ACX Flow en data URI (réduit à 600 px pour garder le .eml léger). */
+async function logoDataUri(): Promise<string> {
+  try {
+    const res = await fetch('/acx-flow-logo-transparent.png');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = reject;
+      i.src = url;
+    });
+    const largeur = Math.min(600, img.naturalWidth);
+    const hauteur = Math.max(1, Math.round((img.naturalHeight * largeur) / img.naturalWidth));
+    const canvas = document.createElement('canvas');
+    canvas.width = largeur;
+    canvas.height = hauteur;
+    canvas.getContext('2d')?.drawImage(img, 0, 0, largeur, hauteur);
+    URL.revokeObjectURL(url);
+    return canvas.toDataURL('image/png');
+  } catch {
+    return '';
+  }
+}
+
+/** Télécharge un contenu (texte ou Blob) sous un nom de fichier. */
+function telechargerFichier(nom: string, contenu: string | Blob, type: string) {
+  const blob = contenu instanceof Blob ? contenu : new Blob([contenu], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = nom;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+/** Construit un brouillon Outlook (.eml) : HTML + pièce jointe Excel en base64. */
+function genererEml(opts: { to: string; subject: string; html: string; pjNom: string; pjType: string; pjBase64: string }): string {
+  const boundary = 'ACXFLOW' + Math.random().toString(36).slice(2, 12);
+  const wrap = (b64: string) => b64.replace(/.{76}/g, '$&\r\n');
+  return [
+    `To: ${opts.to}`,
+    `Subject: ${encoderSujet(opts.subject)}`,
+    `Date: ${new Date().toUTCString()}`,
+    'MIME-Version: 1.0',
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    '',
+    `--${boundary}`,
+    'Content-Type: text/html; charset="utf-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    wrap(utf8VersBase64(opts.html)),
+    `--${boundary}`,
+    `Content-Type: ${opts.pjType}; name="${opts.pjNom}"`,
+    'Content-Transfer-Encoding: base64',
+    `Content-Disposition: attachment; filename="${opts.pjNom}"`,
+    '',
+    wrap(opts.pjBase64),
+    `--${boundary}--`,
+    '',
+  ].join('\r\n');
 }
 
 export default function FacturesPage() {
@@ -93,7 +188,8 @@ export default function FacturesPage() {
     return [...map.entries()];
   }, [resultat.lignes]);
 
-  const exporterExcel = async () => {
+  /** Construit le classeur Excel de la facture (Synthèse, Price Plan, Détails, Anomalies, Référence). */
+  const construireWorkbook = async () => {
     const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
 
@@ -154,8 +250,13 @@ export default function FacturesPage() {
     }
 
     const nomFichier = (snap.nomCommande || `facture-pava-${mois}`).replace(/[\\/:*?"<>|]/g, '_');
-    XLSX.writeFile(wb, `${nomFichier}.xlsx`);
-    void addVersion('factures', `${nomFichier}.xlsx`, resultat.lignes.length, resultat.totalRecalcule);
+    return { wb, XLSX, nomFichier: `${nomFichier}.xlsx` };
+  };
+
+  const exporterExcel = async () => {
+    const { wb, XLSX, nomFichier } = await construireWorkbook();
+    XLSX.writeFile(wb, nomFichier);
+    void addVersion('factures', nomFichier, resultat.lignes.length, resultat.totalRecalcule);
   };
 
   const exporterPdf = async () => {
@@ -457,6 +558,101 @@ export default function FacturesPage() {
     doc.save(`${nomPdf}.pdf`);
   };
 
+  // ─── Envoi facture : brouillon Outlook (.eml) avec résumé dans le corps (comme VDM) ───
+  const [envoiOuvert, setEnvoiOuvert] = useState(false);
+  const [destinataires, setDestinataires] = useState('');
+  const [objet, setObjet] = useState('');
+  const [corps, setCorps] = useState('');
+  const [envoiEnCours, setEnvoiEnCours] = useState(false);
+  const [envoiErreur, setEnvoiErreur] = useState('');
+
+  const ouvrirEnvoi = () => {
+    const label = MOIS.find((m) => m.id === mois)?.label || mois;
+    setObjet(`Détails de la facture PAVA pour le mois ${label}.`);
+    setCorps(`Bonjour,\n\nCi-joint la synthèse et les détails de la facture PAVA pour le mois ${label}.\n\nCordialement.`);
+    setEnvoiErreur('');
+    setEnvoiOuvert(true);
+  };
+
+  /** Corps HTML du mail : logo ACX Flow + résumé (KPI, barres par famille, sommaire par nature). */
+  const genererHtmlResume = (logoUri: string) => {
+    const label = MOIS.find((m) => m.id === mois)?.label || mois;
+    const total = resultat.totalRecalcule;
+    const nbComptes = new Set(resultat.lignes.map((l) => l.no_cli).filter(Boolean)).size;
+    const max = Math.max(1, ...parFamille.map(([, v]) => v.montant));
+    const totalNature = parNature.reduce((s2, [, v]) => s2 + v.montant, 0);
+    const pct = (n: number, t: number) => (t ? ((n / t) * 100).toLocaleString('fr-FR', { maximumFractionDigits: 1 }) : '0');
+    const echap = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const corpsHtml = echap(corps).replace(/\n/g, '<br>');
+    const logoHtml = logoUri
+      ? `<img src="${logoUri}" alt="ACX Flow" width="180" style="display:block;border:0;">`
+      : '<div style="font-size:22px;font-weight:bold;color:#0b1330;">ACX <span style="color:#2563eb;">Flow</span></div>';
+    const barres = parFamille.map(([f, v]) => (
+      `<tr><td style="padding:4px 10px 4px 0;font-size:13px;color:#5b6472;width:80px;">${echap(f)}</td>` +
+      `<td style="padding:4px 0;"><div style="background:#f3e2cf;border-radius:3px;height:14px;">` +
+      `<div style="background:#8b5a2b;border-radius:3px;height:14px;width:${Math.max(2, (v.montant / max) * 100).toFixed(1)}%;"></div></div></td>` +
+      `<td style="padding:4px 0 4px 10px;font-size:13px;color:#1f2937;white-space:nowrap;width:120px;text-align:right;">${fmt(v.montant)} $</td></tr>`
+    )).join('');
+    const sommaire = parNature.map(([n, v]) => (
+      `<tr><td style="padding:6px 10px;font-size:13px;color:#1f2937;">${echap(n)}</td>` +
+      `<td style="padding:6px 10px;font-size:13px;color:#1f2937;text-align:right;">${v.qte}</td>` +
+      `<td style="padding:6px 10px;font-size:13px;color:#1f2937;text-align:right;">${fmt(v.montant)} $</td>` +
+      `<td style="padding:6px 10px;font-size:13px;color:#5b6472;text-align:right;">${pct(v.montant, totalNature)} %</td></tr>`
+    )).join('');
+    const nbAnomalies = resultat.anomalies.length;
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="margin:0;padding:24px;background:#ffffff;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+<div style="max-width:640px;margin:0 auto;">
+${logoHtml}
+<div style="font-size:12px;color:#8a93a6;margin:4px 0 18px;">Plateforme de gestion des équipes · ACX Maroc</div>
+<div style="font-size:14px;line-height:1.6;">${corpsHtml}</div>
+<div style="font-size:17px;font-weight:bold;color:#7a4a1f;margin:22px 0 2px;">Synthèse de la facture PAVA</div>
+<div style="font-size:12px;color:#8a93a6;margin-bottom:12px;">${label}</div>
+<table role="presentation" cellpadding="0" cellspacing="0" width="100%"><tr>
+<td width="33%" style="padding-right:8px;vertical-align:top;"><div style="background:#fdf6ec;border:1px solid #f0e2cc;border-radius:8px;padding:12px;"><div style="font-size:19px;font-weight:bold;color:#1f2937;">${fmt(total)} $</div><div style="font-size:12px;color:#8a6d3b;">Total recalculé</div></div></td>
+<td width="33%" style="padding-right:8px;vertical-align:top;"><div style="background:#fdf6ec;border:1px solid #f0e2cc;border-radius:8px;padding:12px;"><div style="font-size:19px;font-weight:bold;color:#1f2937;">${resultat.lignes.length}</div><div style="font-size:12px;color:#8a6d3b;">Lignes</div></div></td>
+<td width="34%" style="vertical-align:top;"><div style="background:#fdf6ec;border:1px solid #f0e2cc;border-radius:8px;padding:12px;"><div style="font-size:19px;font-weight:bold;color:#1f2937;">${nbComptes}</div><div style="font-size:12px;color:#8a6d3b;">Comptes clients</div></div></td>
+</tr></table>
+<div style="font-size:14px;font-weight:bold;color:#1f2937;margin:20px 0 8px;">Montant par famille</div>
+<table role="presentation" cellpadding="0" cellspacing="0" width="100%">${barres}</table>
+<div style="font-size:14px;font-weight:bold;color:#1f2937;margin:20px 0 8px;">Sommaire — par nature</div>
+<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="border-collapse:collapse;border:1px solid #e5e9f2;">
+<thead><tr style="background:#0b1330;color:#ffffff;"><th style="padding:7px 10px;font-size:12px;text-align:left;">Nature</th><th style="padding:7px 10px;font-size:12px;text-align:right;">Quantité</th><th style="padding:7px 10px;font-size:12px;text-align:right;">Montant ($)</th><th style="padding:7px 10px;font-size:12px;text-align:right;">% du total</th></tr></thead>
+<tbody>${sommaire}
+<tr style="background:#eef2fb;font-weight:bold;"><td style="padding:6px 10px;font-size:13px;">TOTAL</td><td style="padding:6px 10px;font-size:13px;text-align:right;">${parNature.reduce((s2, [, v]) => s2 + v.qte, 0)}</td><td style="padding:6px 10px;font-size:13px;text-align:right;">${fmt(totalNature)} $</td><td style="padding:6px 10px;font-size:13px;text-align:right;">100 %</td></tr>
+</tbody></table>
+${nbAnomalies > 0 ? `<div style="font-size:13px;color:#b45309;margin-top:14px;">${nbAnomalies} anomalie(s) détectée(s) — détail dans le fichier Excel joint.</div>` : ''}
+<div style="font-size:11px;color:#8a93a6;margin-top:24px;border-top:1px solid #e5e9f2;padding-top:10px;">ACX Flow · Espace VL PAVA · Généré le ${new Date().toLocaleDateString('fr-FR')}</div>
+</div></body></html>`;
+  };
+
+  const telechargerBrouillon = async () => {
+    if (!destinataires.trim()) { setEnvoiErreur('Indiquez au moins un destinataire.'); return; }
+    if (!objet.trim()) { setEnvoiErreur('L’objet ne peut pas être vide.'); return; }
+    setEnvoiEnCours(true);
+    setEnvoiErreur('');
+    try {
+      const { wb, XLSX, nomFichier } = await construireWorkbook();
+      const buffer = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+      const pjBase64 = await blobVersBase64(new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+      const logoUri = await logoDataUri();
+      const eml = genererEml({
+        to: destinataires.trim(),
+        subject: objet.trim(),
+        html: genererHtmlResume(logoUri),
+        pjNom: `facture-pava-${mois}.xlsx`,
+        pjType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        pjBase64,
+      });
+      telechargerFichier(`brouillon-facture-pava-${mois}.eml`, eml, 'message/rfc822');
+      void addVersion('factures', nomFichier, resultat.lignes.length, resultat.totalRecalcule);
+      setEnvoiOuvert(false);
+    } catch {
+      setEnvoiErreur('La génération du brouillon a échoué. Réessayez.');
+    } finally {
+      setEnvoiEnCours(false);
+    }
+  };
+
   if (snap.enChargement) {
     return (
       <>
@@ -521,13 +717,22 @@ export default function FacturesPage() {
         <div>
           <div className="g-kicker"><i /> {validee ? 'Facture validée' : 'Facture en cours'}</div>
           <h2>{MOIS.find((m) => m.id === mois)?.label} · <em>{fmt(resultat.totalRecalcule)} $</em></h2>
-          <p>{resultat.lignes.length} lignes · PDF pro avec en-tête, logo Flow, tableaux et graphes · Excel avec Synthèse, Price Plan, Détails, Anomalies.</p>
+          <p>{resultat.lignes.length} lignes · PDF pro avec en-tête, logo Flow, tableaux et graphes · Excel avec Synthèse, Price Plan, Détails, Anomalies · envoi Outlook (.eml) avec synthèse dans le message.</p>
           <div className="g-hero-actions">
             <button type="button" className="g-btn" onClick={exporterExcel}>
               Télécharger Excel
             </button>
             <button type="button" className="g-btn g-btn--ghost" onClick={exporterPdf}>
               Télécharger PDF
+            </button>
+            <button
+              type="button"
+              className="g-btn"
+              onClick={ouvrirEnvoi}
+              disabled={resultat.lignes.length === 0}
+              title={resultat.lignes.length === 0 ? 'Aucune ligne pour ce mois' : 'Brouillon Outlook (.eml) avec la facture Excel jointe et la synthèse dans le message'}
+            >
+              ✉️ Envoyer la facture
             </button>
           </div>
         </div>
@@ -611,6 +816,68 @@ export default function FacturesPage() {
           ))}
         </ul>
       </section>
+
+      {envoiOuvert && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Envoyer la facture"
+          onClick={() => !envoiEnCours && setEnvoiOuvert(false)}
+          style={{ position: 'fixed', inset: 0, zIndex: 60, background: 'rgba(11,19,48,.55)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{ background: '#fff', borderRadius: 16, padding: 24, width: '100%', maxWidth: 560, maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 24px 60px rgba(11,19,48,.35)' }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <h3 style={{ margin: 0, fontSize: 18, color: '#0b1330' }}>✉️ Envoyer la facture</h3>
+              <button type="button" aria-label="Fermer" onClick={() => !envoiEnCours && setEnvoiOuvert(false)} style={{ background: 'none', border: 'none', fontSize: 20, cursor: 'pointer', color: '#64748b' }}>✕</button>
+            </div>
+            <p style={{ fontSize: 13, color: '#64748b', margin: '8px 0 16px' }}>
+              Prépare un brouillon Outlook avec la facture Excel jointe et la synthèse dans le message.
+            </p>
+            <label style={{ display: 'block', fontSize: 13, fontWeight: 700, color: '#0b1330', marginBottom: 12 }}>
+              Destinataires
+              <input
+                className="g-input"
+                value={destinataires}
+                onChange={(e) => setDestinataires(e.target.value)}
+                placeholder="ex. marzouk.ousmane@videotron.com; Marzouk.Amadou@xceedcc.com"
+                style={{ marginTop: 6 }}
+              />
+            </label>
+            <label style={{ display: 'block', fontSize: 13, fontWeight: 700, color: '#0b1330', marginBottom: 12 }}>
+              Objet
+              <input
+                className="g-input"
+                value={objet}
+                onChange={(e) => setObjet(e.target.value)}
+                style={{ marginTop: 6 }}
+              />
+            </label>
+            <label style={{ display: 'block', fontSize: 13, fontWeight: 700, color: '#0b1330', marginBottom: 16 }}>
+              Corps du message
+              <textarea
+                className="g-input"
+                value={corps}
+                onChange={(e) => setCorps(e.target.value)}
+                rows={5}
+                style={{ marginTop: 6, resize: 'vertical' }}
+              />
+            </label>
+            {envoiErreur && <p style={{ fontSize: 13, color: '#dc2626', margin: '0 0 12px' }}>{envoiErreur}</p>}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              <button type="button" className="g-btn g-btn--ghost" onClick={() => !envoiEnCours && setEnvoiOuvert(false)} disabled={envoiEnCours}>Annuler</button>
+              <button type="button" className="g-btn" onClick={telechargerBrouillon} disabled={envoiEnCours}>
+                {envoiEnCours ? 'Génération…' : '📧 Télécharger le brouillon Outlook'}
+              </button>
+            </div>
+            <p style={{ fontSize: 12, color: '#94a3b8', margin: '14px 0 0' }}>
+              Ouvre ensuite le fichier .eml dans Outlook, vérifie le message puis envoie-le.
+            </p>
+          </div>
+        </div>
+      )}
     </>
   );
 }
