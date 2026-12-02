@@ -6,7 +6,7 @@
  * « Data importés » affiche un sommaire des lignes importées (pas toutes les lignes).
  */
 
-import { useState, useSyncExternalStore } from 'react';
+import { useMemo, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { getPavaState, subscribePava, addImportedFile, createCommande, setActiveCommande, addHistorique, addVersion, changerMoisCommande, type PavaLigne } from '@/lib/pava-store';
 import { detecterFeuille, normaliserLigne, ligneDepuisRow, type FeuilleDetectee } from '@/lib/pava/normalize';
@@ -21,6 +21,8 @@ interface FeuillePrete {
   detectee: FeuilleDetectee;
   rows: Record<string, unknown>[];
   coche: boolean;
+  /** N° de ligne Excel (1-based) de la première ligne de données. */
+  ligneDepart: number;
 }
 
 export default function ImportationPage() {
@@ -33,6 +35,7 @@ export default function ImportationPage() {
   const [message, setMessage] = useState('');
   const [chargement, setChargement] = useState(false);
   const [pending, setPending] = useState<{ nomFichier: string; feuilles: FeuillePrete[] } | null>(null);
+  const [filtreMois, setFiltreMois] = useState(true);
 
   const creer = async () => {
     if (!nom.trim()) {
@@ -72,17 +75,36 @@ export default function ImportationPage() {
       const feuilles: FeuillePrete[] = [];
       for (const nomFeuille of wb.SheetNames) {
         const ws = wb.Sheets[nomFeuille];
-        const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
+        // Les exports bruts ont souvent des lignes de titre AVANT les en-têtes
+        // (« COMMANDE DETAIL… », « Données du: … », « Mise à jour : … ») :
+        // on cherche la vraie ligne d'en-têtes au lieu de supposer la ligne 1,
+        // sinon les colonnes sont fausses et la feuille est ignorée.
+        const brut = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+        if (brut.length === 0) continue;
+        const MARQUEURS = ['no cli', 'no client', 'num_cli', 'no_serv', 'cle_com', 'date saisie', 'date complétée', 'type commande', 'groupe service', 'cd_src_com', 'no source ci', 'paiement_pav', 'quantite services', 'desc_abr_serv', 'sous_famille_aff'];
+        let idxEntete = 0;
+        for (let i = 0; i < Math.min(brut.length, 15); i++) {
+          const cellules = brut[i].map((c) => String(c ?? '').toLowerCase().trim());
+          if (MARQUEURS.filter((m) => cellules.includes(m)).length >= 2) { idxEntete = i; break; }
+        }
+        const entetes = brut[idxEntete].map((c, j) => String(c ?? '').trim() || `col_${j}`);
+        const rows: Record<string, unknown>[] = [];
+        for (let i = idxEntete + 1; i < brut.length; i++) {
+          const r = brut[i];
+          if (!r.some((c) => String(c ?? '').trim() !== '')) continue;
+          rows.push(Object.fromEntries(entetes.map((h, j) => [h, r[j] ?? ''])));
+        }
         if (rows.length === 0) continue;
-        const colonnes = Object.keys(rows[0]);
+        const colonnes = entetes;
         // Échantillon de lignes : la détection par contenu (feuille renommée)
         // s'appuie sur les colonnes ET les valeurs.
         const detectee = detecterFeuille(nomFeuille, colonnes, rows.slice(0, 50));
         // Feuilles de référence (Price Plan, synthèse, COM, inconnues) : jamais
         // des lignes facturables → décochées et verrouillées à l'import.
         const coche = !detectee.ignorer;
-        feuilles.push({ nom: nomFeuille, detectee, rows, coche });
+        feuilles.push({ nom: nomFeuille, detectee, rows, coche, ligneDepart: idxEntete + 2 });
       }
+      setFiltreMois(true);
       if (feuilles.length === 0) {
         setMessage('Aucune feuille exploitable trouvée dans ce fichier.');
       } else {
@@ -96,6 +118,30 @@ export default function ImportationPage() {
     }
   };
 
+  // Répartition des lignes par mois de complétion (filtre mensuel à l'import :
+  // un export brut annuel importé dans une commande « novembre » ne doit pas
+  // tout timbrer novembre).
+  const comptesMois = useMemo(() => {
+    if (!pending || !snap.mois) return null;
+    let dedans = 0, dehors = 0, inconnu = 0;
+    for (const f of pending.feuilles) {
+      if (f.detectee.ignorer || !f.coche) continue;
+      for (const row of f.rows) {
+        const n = normaliserLigne(row, f.detectee, 0, snap.mois);
+        if (!n.mois_compl) inconnu++;
+        else if (n.mois_compl === snap.mois) dedans++;
+        else dehors++;
+      }
+    }
+    return { dedans, dehors, inconnu };
+  }, [pending, snap.mois]);
+
+  const nbImport = pending
+    ? (filtreMois && snap.mois && comptesMois
+        ? comptesMois.dedans + comptesMois.inconnu
+        : pending.feuilles.filter((f) => f.coche && !f.detectee.ignorer).reduce((s2, f) => s2 + f.rows.length, 0))
+    : 0;
+
   /** Étape 2 — importer les feuilles cochées après confirmation.
    * Les feuilles de référence (Price Plan, FAC PAVA/synthèse, COM) sont ignorées :
    * elles ne sont jamais des lignes facturables (sinon double comptage). */
@@ -104,6 +150,7 @@ export default function ImportationPage() {
     const nouvelles: PavaLigne[] = [];
     const feuilles: string[] = [];
     const ignorees: string[] = [];
+    let horsMois = 0;
     let compteur = snap.lignes.length + 1;
 
     for (const f of pending.feuilles) {
@@ -114,8 +161,11 @@ export default function ImportationPage() {
       if (!f.coche) continue;
       feuilles.push(`${f.nom} (${f.detectee.format}/${f.detectee.nature})`);
       for (let i = 0; i < f.rows.length; i++) {
-        const norm = normaliserLigne(f.rows[i], f.detectee, i + 2, snap.mois);
+        const norm = normaliserLigne(f.rows[i], f.detectee, f.ligneDepart + i, snap.mois);
         if (norm.ligne_total) continue;
+        // Filtre mensuel : un export annuel importé dans une commande mensuelle
+        // ne garde que les lignes complétées ce mois-là (sans date : conservées).
+        if (filtreMois && snap.mois && norm.mois_compl && norm.mois_compl !== snap.mois) { horsMois++; continue; }
         const id = `${snap.mois}-IMP-${String(compteur++).padStart(4, '0')}`;
         norm.ligne_id = id;
         // Déménagement : si la raison officielle est vide mais que la ligne
@@ -144,7 +194,7 @@ export default function ImportationPage() {
     setChargement(false);
     setPending(null);
     if (ok) {
-      setMessage(`${nouvelles.length} lignes importées et enregistrées.${ignorees.length ? ` Feuilles de référence ignorées : ${ignorees.join(', ')}.` : ''} Passez à l’Analyse.`);
+      setMessage(`${nouvelles.length} lignes importées et enregistrées.${horsMois ? ` ${horsMois.toLocaleString('fr-FR')} ligne(s) hors mois ${snap.mois} ignorée(s).` : ''}${ignorees.length ? ` Feuilles de référence ignorées : ${ignorees.join(', ')}.` : ''} Passez à l’Analyse.`);
     } else {
       setMessage(snap.erreur || 'Enregistrement impossible — réessayez.');
     }
@@ -323,9 +373,18 @@ export default function ImportationPage() {
                 </label>
               ))}
             </div>
+            {snap.mois && comptesMois && comptesMois.dehors > 0 && (
+              <label style={{ display: 'flex', gap: 10, alignItems: 'center', fontSize: 13, padding: '8px 10px', borderRadius: 10, background: 'rgba(217,119,6,.06)', border: '1px solid var(--g-line, #e4e8f1)', cursor: 'pointer', marginTop: 8 }}>
+                <input type="checkbox" checked={filtreMois} onChange={(e) => setFiltreMois(e.target.checked)} />
+                <span style={{ flex: 1 }}>
+                  Ne garder que les lignes complétées en <b>{snap.mois}</b> — {comptesMois.dehors.toLocaleString('fr-FR')} ligne(s) d&apos;autres mois seront ignorées
+                  {comptesMois.inconnu > 0 && <> ({comptesMois.inconnu.toLocaleString('fr-FR')} sans date : conservées)</>}
+                </span>
+              </label>
+            )}
             <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
               <button type="button" className="g-btn" disabled={chargement} onClick={() => void importer()}>
-                {chargement ? 'Enregistrement…' : `Importer (${pending.feuilles.filter((f) => f.coche && !f.detectee.ignorer).reduce((s2, f) => s2 + f.rows.length, 0).toLocaleString('fr-FR')} lignes)`}
+                {chargement ? 'Enregistrement…' : `Importer (${nbImport.toLocaleString('fr-FR')} lignes)`}
               </button>
               <button type="button" className="g-btn g-btn--ghost" disabled={chargement} onClick={() => setPending(null)}>Annuler</button>
             </div>

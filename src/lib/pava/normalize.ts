@@ -40,7 +40,7 @@ export function detecterFeuille(
   /** Nature devinée depuis les données : colonne type de commande + code source. */
   const natureDepuisContenu = (): { nature: Nature; detail: string } => {
     const scores: Record<'reno' | 'ajout' | 'saca', number> = { reno: 0, ajout: 0, saca: 0 };
-    const colType = ['TYPE_COMMANDE_COR', 'TYPE_COMMANDE', 'COMMANDES', 'COMMANDE', 'TYPE_CMD'].find((c) => ensemble.has(norm(c)));
+    const colType = ['TYPE_COMMANDE_COR', 'TYPE_COMMANDE', 'COMMANDES', 'COMMANDE', 'TYPE_CMD', 'Type Commande'].find((c) => ensemble.has(norm(c)));
     const colSrc = ['CD_SRC_COM', 'SRC_COM_TXT', 'SRC_COM', 'SOURCE', 'No Source Ci'].find((c) => ensemble.has(norm(c)));
     for (const row of echantillon) {
       const val = (c?: string) => (c ? String(row[c] ?? '') : '');
@@ -91,9 +91,12 @@ export function detecterFeuille(
   const estFeuilleData = a('NO_CLI', 'No Client', 'NO_CLIENT', 'NUM_CLI') || aLaFois('CLE_COM', 'NO_SERV');
   if (estFeuilleData) {
     const { nature, detail } = natureDepuisContenu();
+    // Format ACJ : colonne « Groupe Service » (codes INT_CAB, TPC_ACCES…)
+    // au lieu de SOUS_FAMILLE_AFF — sans cela, famille et code service restent vides.
+    const acj = a('Groupe Service');
     return {
-      nom, format: 'VL', nature, colonnes,
-      avertissement: `Nom de feuille inconnu — importée comme ${nature === 'RENO' ? 'RENOUVELLEMENT' : nature === 'SACA' ? 'SOURCE SACA' : nature} (${detail}). Vérifiez la catégorie.`,
+      nom, format: acj ? 'ACJ' : 'VL', nature, colonnes,
+      avertissement: `Nom de feuille inconnu — importée comme ${nature === 'RENO' ? 'RENOUVELLEMENT' : nature === 'SACA' ? 'SOURCE SACA' : nature} (${detail})${acj ? ' · format ACJ (Groupe Service)' : ''}. Vérifiez la catégorie.`,
     };
   }
   return { nom, format: 'VL', nature: 'AJOUT', colonnes, ignorer: true, avertissement: 'Feuille sans colonnes PAVA reconnues (ni N° client, ni commande/service) : ignorée.' };
@@ -181,7 +184,7 @@ export function normaliserLigne(brute: Record<string, unknown>, feuille: Feuille
 
   const acj = feuille.format === 'ACJ';
   const noCli = str(get('NO_CLI', 'No Client', 'NO_CLIENT', 'NUM_CLI'));
-  const dateCompl = dateIso(get('DT_COMPL_COM', 'Date Completée', 'DT_COMPL', 'DATE_COMPL', 'COMPL_D'));
+  const dateCompl = dateIso(get('DT_COMPL_COM', 'Date Complétée', 'Date Completée', 'DT_COMPL', 'DATE_COMPL', 'COMPL_D', 'COMPL_DT'));
   const paiement = num(get('PAIEMENT_PAV', 'Paiement PAV', 'PAIEMENT', 'MT_PAV', 'MONTANT'));
 
   // Mois de complétion : colonnes officielles d'abord (fiables), sinon la date
@@ -192,6 +195,11 @@ export function normaliserLigne(brute: Record<string, unknown>, feuille: Feuille
   const codeService = acj ? str(get('Groupe Service')) : str(get('DESC_ABR_SERV', 'ABR_SERV', 'CODE_SERVICE'));
   const famille = familleDepuisCode(codeService, acj ? str(get('Groupe Service')) : str(get('SOUS_FAMILLE_AFF', 'FAMILLE_AFF', 'FAMILLE', 'SOUS_FAMILLE')));
   const qty = num(get('QT_SERV_COM_COMPL', 'Quantite Services', 'QT_SERV_COM', 'QT_SERV', 'QUANTITE', 'QTE')) ?? 1;
+  const typeCmd = str(get('TYPE_COMMANDE_COR', 'Type Commande', 'TYPE_COMMANDE', 'COMMANDES', 'TYPE_CMD'));
+  // Feuille mixte (export brut AJOUT + RENO dans la même feuille) : la nature
+  // de la ligne suit sa colonne type de commande quand elle est renseignée.
+  const natureLigne: Nature = /RENOUVEL|NOUVELLE|RENO\b/i.test(typeCmd) ? 'RENO'
+    : /AJOUT|BRANCHE/i.test(typeCmd) ? 'AJOUT' : feuille.nature;
 
   return {
     periode,
@@ -201,7 +209,7 @@ export function normaliserLigne(brute: Record<string, unknown>, feuille: Feuille
     cle_com: str(get('CLE_COM', 'REF_COM')),
     no_cli: noCli,
     nom_client: str(get('NOM_CLIENT', 'NOM_CLI')),
-    nature: feuille.nature,
+    nature: natureLigne,
     famille,
     code_service: codeService,
     puissance: str(get('PUISSANCE', 'PUISS')),
@@ -211,16 +219,16 @@ export function normaliserLigne(brute: Record<string, unknown>, feuille: Feuille
     mois_compl: moisCompl,
     src_code: sourceDepuisCode(str(get('CD_SRC_COM', 'No Source Ci', 'SRC_COM', 'CD_SRC'))),
     vendeur_no: str(get('NO_VENDEUR', 'No Employé', 'NUM_VENDEUR')),
-    vendeur_nom: str(get('NOM_VENDEUR', 'VENDEUR_NOM')),
+    vendeur_nom: str(get('NOM_VENDEUR', 'VENDEUR_NOM', 'Nom Employé')),
     tp_com_ci: str(get('TP_COM_CI', 'TP_COM')),
     raison: str(get('DESC_RSN_COM', 'Raison Du Débranchement', 'RSN_COM', 'DESC_RSN')),
     paiement_pav: paiement,
     ligne_total: estLigneTotal(noCli, dateCompl, paiement),
     ligne_id: '',
     no_serv: str(get('NO_SERV', 'NUM_SERV')),
-    type_cmd: str(get('TYPE_COMMANDE_COR', 'Type Commande', 'TYPE_COMMANDE', 'COMMANDES', 'TYPE_CMD')),
+    type_cmd: typeCmd,
     // ACJ : pas de forfait ni d'engagement → Internet et TPC en ajout ne sont pas contrôlables
-    verifiable: !(acj && feuille.nature === 'AJOUT' && (famille === 'CAB' || famille === 'TPC')),
+    verifiable: !(acj && natureLigne === 'AJOUT' && (famille === 'CAB' || famille === 'TPC')),
     ancienne: false,
   };
 }
