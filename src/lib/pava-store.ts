@@ -118,6 +118,8 @@ export interface PavaState {
   enChargement?: boolean;
   /** Dernière erreur de synchronisation avec la base (mode DB). */
   erreur?: string;
+  /** Progression d'un import en lots : « 3/12 », pour l'affichage. */
+  progression?: { fait: number; total: number } | null;
 }
 
 const KEY = 'flow-pava-v1';
@@ -284,6 +286,8 @@ function ecrirePrefs(p: Prefs) {
 
 let dbState: PavaState | null = null;
 let dbErreur = '';
+/** Progression de l'import en cours (hors état persistant, remis à null après). */
+let dbProgression: { fait: number; total: number } | null = null;
 
 /**
  * État vide de chargement — RÉFÉRENCE STABLE OBLIGATOIRE.
@@ -342,6 +346,7 @@ function assembler(commandes: Commande[], params: PavaParams): PavaState {
     synthese: active?.synthese || null,
     renouvellements: active?.renouvellements || [],
     erreur: dbErreur || undefined,
+    progression: dbProgression,
   };
 }
 
@@ -367,7 +372,14 @@ async function api<T>(chemin: string, init?: RequestInit): Promise<T> {
 
 function noterErreur(e: unknown) {
   dbErreur = e instanceof Error ? e.message : String(e);
-  if (dbState) dbState = { ...dbState, erreur: dbErreur };
+  if (dbState) dbState = { ...dbState, erreur: dbErreur, progression: null };
+  emit();
+}
+
+/** Progression d'un import découpé en lots (affichée pendant l'envoi). */
+function noterProgression(fait: number, total: number) {
+  dbProgression = { fait, total };
+  if (dbState) dbState = { ...dbState, progression: dbProgression };
   emit();
 }
 
@@ -375,6 +387,11 @@ function effacerErreur() {
   if (dbErreur) {
     dbErreur = '';
     if (dbState) dbState = { ...dbState, erreur: undefined };
+  }
+  if (dbProgression) {
+    dbProgression = null;
+    if (dbState) dbState = { ...dbState, progression: null };
+    emit();
   }
 }
 
@@ -476,6 +493,33 @@ async function dbDeleteCommande(id: string): Promise<boolean> {
   return true;
 }
 
+/**
+ * Taille d'un lot d'import, en lignes.
+ *
+ * Vercel plafonne TOUTE requête à 4,5 Mo (limite dure, non configurable).
+ * Une ligne PavaLigne pèse ~600 octets en JSON → 400 lignes ≈ 240 Ko, soit
+ * une marge très large même avec des noms de clients longs. Un fichier de
+ * 1,2 Mo produit ~4 800 lignes → 12 lots au lieu d'un envoi de 4,7 Mo qui
+ * déclenchait l'erreur 413.
+ */
+const LOT_IMPORT = 400;
+
+/** Au-delà de ce nombre de lignes, on découpe ; en-dessous, un seul envoi suffit. */
+const SEUIL_DECOUPAGE = 900;
+
+/**
+ * Clé de reprise d'un import : identifie de façon stable « ce fichier, ces
+ * feuilles, pour cette commande ». Elle est stockée sur la ligne pava_fichiers
+ * et permet, après un échec au lot 5/12, de reprendre l'envoi sur le même
+ * fichier au lieu d'en recréer un (donc sans aucun doublon).
+ */
+function cleImport(fichier: ImportedFile, idCmd: string): string {
+  const base = [idCmd, fichier.nom, (fichier.feuilles || []).slice().sort().join('+'), fichier.mois || ''].join('|');
+  let h = 5381;
+  for (let i = 0; i < base.length; i++) h = ((h * 33) ^ base.charCodeAt(i)) >>> 0;
+  return `imp-${h.toString(36)}`;
+}
+
 async function dbAddImportedFile(fichier: ImportedFile, nouvelles: PavaLigne[], refs?: RefsImport): Promise<boolean> {
   const s = etatDb();
   const idCmd = s.activeCommandeId;
@@ -483,25 +527,89 @@ async function dbAddImportedFile(fichier: ImportedFile, nouvelles: PavaLigne[], 
     noterErreur(new Error('Aucune commande active — créez une commande avant d’importer.'));
     return false;
   }
+
+  // Petit import : un seul appel (comportement r11 conservé).
+  if (nouvelles.length <= SEUIL_DECOUPAGE) {
+    try {
+      const r = await api<{ fichier: ImportedFile; lignes: PavaLigne[] }>(`/commandes/${idCmd}/fichiers`, {
+        method: 'POST',
+        body: JSON.stringify({ fichier, lignes: nouvelles, com: refs?.com || [], synthese: refs?.synthese ?? null }),
+      });
+      const commandes = s.commandes.map((c) =>
+        c.id === idCmd
+          ? { ...c, fichiers: [r.fichier, ...c.fichiers], lignes: [...c.lignes, ...r.lignes] }
+          : c
+      );
+      effacerErreur();
+      dbState = assembler(commandes, s.params);
+      emit();
+      void chargerLignesCmd(idCmd, true);
+      return true;
+    } catch (e) {
+      noterErreur(e);
+      return false;
+    }
+  }
+
+  // Gros import : envoi en lots successifs (r12 — contourne le 413 de Vercel).
+  const total = Math.ceil(nouvelles.length / LOT_IMPORT);
+  const recues: PavaLigne[] = [];
+  let fichierId = '';
+  // Clé de reprise stable : si l'import du même fichier a déjà commencé
+  // (lot 0 accepté puis échec réseau), on reprend sur le MÊME pava_fichiers
+  // au lieu d'en créer un second → jamais de doublon après relance.
+  const cleReprise = cleImport(fichier, idCmd);
   try {
-    const r = await api<{ fichier: ImportedFile; lignes: PavaLigne[] }>(`/commandes/${idCmd}/fichiers`, {
-      method: 'POST',
-      body: JSON.stringify({ fichier, lignes: nouvelles, com: refs?.com || [], synthese: refs?.synthese ?? null }),
-    });
-    const commandes = s.commandes.map((c) =>
-      c.id === idCmd
-        ? { ...c, fichiers: [r.fichier, ...c.fichiers], lignes: [...c.lignes, ...r.lignes] }
-        : c
-    );
+    const reprise = await api<{ fichierId: string | null; recu: number }>(
+      `/commandes/${idCmd}/fichiers?cle=${encodeURIComponent(cleReprise)}`,
+      { method: 'GET' }
+    ).catch(() => ({ fichierId: null, recu: 0 }));
+    if (reprise?.fichierId) {
+      fichierId = reprise.fichierId;
+      noterProgression(0, total);
+    }
+    for (let index = 0; index < total; index++) {
+      const tranche = nouvelles.slice(index * LOT_IMPORT, (index + 1) * LOT_IMPORT);
+      noterProgression(index + 1, total);
+      const r = await api<{
+        fichierId: string;
+        recu: number;
+        ajoutees: number;
+        termine: boolean;
+        stats?: unknown;
+      }>(`/commandes/${idCmd}/fichiers`, {
+        method: 'POST',
+        body: JSON.stringify({
+          lot: {
+            fichierId: fichierId || undefined,
+            cle: cleReprise,
+            nom: index === 0 ? fichier.nom : undefined,
+            feuilles: index === 0 ? fichier.feuilles : undefined,
+            mois: fichier.mois ?? null,
+            index,
+            total,
+            lignes: tranche,
+          },
+        }),
+      });
+      fichierId = r.fichierId;
+      recues.push(...tranche);
+    }
+    noterProgression(total, total);
+
+    // État local : le serveur a tout ; on recharge les lignes pour rester aligné.
     effacerErreur();
-    dbState = assembler(commandes, s.params);
-    emit();
-    // Recharger les références de rapprochement (COM, synthèse, historique)
-    // maintenant stockées côté base pour cette commande.
-    void chargerLignesCmd(idCmd, true);
+    await chargerLignesCmd(idCmd, true);
     return true;
   } catch (e) {
-    noterErreur(e);
+    // Le lot en échec est rejouable : les lots déjà acceptés sont conservés
+    // côté serveur et le dédoublonnage par id empêche tout doublon.
+    noterErreur(
+      new Error(
+        `${e instanceof Error ? e.message : String(e)} — ${recues.length}/${nouvelles.length} lignes enregistrées. ` +
+          `Relancez l'import du même fichier : les lots déjà reçus seront ignorés.`
+      )
+    );
     return false;
   }
 }

@@ -186,7 +186,15 @@ export default function ImportationPage() {
       return;
     }
     setChargement(true);
-    setMessage(`Enregistrement de ${nouvelles.length} lignes dans la base…`);
+    // Gros volume : l'envoi est découpé en lots de 400 lignes pour rester
+    // sous la limite de 4,5 Mo de Vercel (erreur 413). La progression est
+    // affichée lot par lot depuis le store.
+    const nbLots = Math.ceil(nouvelles.length / 400);
+    setMessage(
+      nouvelles.length > 900
+        ? `Enregistrement de ${nouvelles.length.toLocaleString('fr-FR')} lignes en ${nbLots} lots de 400 (limite Vercel)…`
+        : `Enregistrement de ${nouvelles.length} lignes dans la base…`
+    );
     const ok = await addImportedFile(
       { id: `f-${Date.now()}`, nom: pending.nomFichier, date: new Date().toLocaleString('fr-FR'), feuilles, nbLignes: nouvelles.length, mois: snap.mois },
       nouvelles
@@ -384,10 +392,32 @@ export default function ImportationPage() {
             )}
             <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
               <button type="button" className="g-btn" disabled={chargement} onClick={() => void importer()}>
-                {chargement ? 'Enregistrement…' : `Importer (${nbImport.toLocaleString('fr-FR')} lignes)`}
+                {chargement
+                  ? snap.progression
+                    ? `Envoi… ${snap.progression.fait}/${snap.progression.total} lots`
+                    : 'Enregistrement…'
+                  : `Importer (${nbImport.toLocaleString('fr-FR')} lignes)`}
               </button>
               <button type="button" className="g-btn g-btn--ghost" disabled={chargement} onClick={() => setPending(null)}>Annuler</button>
             </div>
+            {chargement && snap.progression && snap.progression.total > 1 && (
+              <div style={{ marginTop: 10 }}>
+                <div style={{ height: 6, borderRadius: 99, background: 'var(--g-line, #e4e8f1)', overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      height: '100%',
+                      width: `${Math.round((snap.progression.fait / snap.progression.total) * 100)}%`,
+                      background: 'var(--g-accent, #2563eb)',
+                      transition: 'width .2s ease',
+                    }}
+                  />
+                </div>
+                <p style={{ fontSize: 12, color: 'var(--g-muted, #6b7280)', margin: '6px 0 0' }}>
+                  Lot {snap.progression.fait} sur {snap.progression.total} — si un lot échoue, relancez le même fichier :
+                  les lots déjà reçus sont ignorés, aucun doublon.
+                </p>
+              </div>
+            )}
           </div>
         )}
         {message && <p style={{ marginTop: 12, fontSize: 13 }}><b>{message}</b></p>}
