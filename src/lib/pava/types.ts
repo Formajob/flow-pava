@@ -56,6 +56,8 @@ export interface PavaRow {
   ligne_id: string;
   no_serv: string;
   type_cmd: string;
+  /** Statut de la commande normalisé : COMPLETE | ANNULEE | SAISIE | DIMINUTION | '' (inconnu). */
+  statut: string;
   /** Faux si le prix ne peut pas être contrôlé (format ACJ : pas de forfait ni d'engagement). */
   verifiable: boolean;
   /** Vrai si la ligne vient d'un ancien import sans métadonnées (règles dégradées). */
@@ -108,11 +110,42 @@ export interface PavaParams {
   n_mois: number; // 3 (R03)
   demenagement_payable: boolean; // R09
   sources: string[]; // 43, 45, 41, etc.
+  /** RF-01 — statuts facturés (normalisés). Par défaut : COMPLETE seulement. */
+  statuts_facturables: string[];
+  /** RF-01 — statuts exclus de la facture. */
+  statuts_exclus: string[];
+  /** RF-04 — un renouvellement vaut 65 $ PAR LIGNE, la quantité ne multiplie pas. */
+  renouvellement_par_ligne: boolean;
+  /** RF-05 — seules ces familles multiplient le forfait par la quantité (CELL). */
+  multiplication_quantite: string[];
+  /** Le champ `statut` est-il renseigné dans les lignes ? (fichiers d'avant r13). */
+  statut_connu?: boolean;
+}
+
+/**
+ * Fusion avec les valeurs par défaut : une base enregistrée avant l'ajout de
+ * nouvelles règles (statuts facturables, multiplication par la quantité) reste
+ * lisible. Les prix validés en base ne sont jamais écrasés.
+ */
+export function fusionnerParams(brut: Partial<PavaParams> | null | undefined): PavaParams {
+  const p = brut || {};
+  return {
+    ...DEFAULT_PARAMS,
+    ...p,
+    internet: { ...DEFAULT_PARAMS.internet, ...(p.internet || {}) },
+    tpc: { ...DEFAULT_PARAMS.tpc, ...(p.tpc || {}) },
+    statuts_facturables: p.statuts_facturables ?? DEFAULT_PARAMS.statuts_facturables,
+    statuts_exclus: p.statuts_exclus ?? DEFAULT_PARAMS.statuts_exclus,
+    renouvellement_par_ligne: p.renouvellement_par_ligne ?? DEFAULT_PARAMS.renouvellement_par_ligne,
+    multiplication_quantite: p.multiplication_quantite ?? DEFAULT_PARAMS.multiplication_quantite,
+  };
 }
 
 export const DEFAULT_PARAMS: PavaParams = {
   renouvellement: 65,
-  internet: { '15': 150, '100': 200, '200': 250, '400': 300, '500': 300, 'Giga': 300 },
+  // 50 mb/s = 200 $ : facturé en octobre (2 lignes @A50Y) alors qu'il est absent
+  // du Price Plan du client → ajouté à la grille.
+  internet: { '15': 150, '50': 200, '100': 200, '200': 250, '400': 300, '500': 300, 'Giga': 300 },
   tpc: { '60': 150, '36': 100, '12': 100, '24': 100, 'sans': 100 },
   sim: 150,
   tv: 100,
@@ -123,4 +156,12 @@ export const DEFAULT_PARAMS: PavaParams = {
   n_mois: 3,
   demenagement_payable: false,
   sources: ['43', '45', '41', '07'],
+  // Règles rétablies depuis les anciennes factures (Avril / Juin / Sept / Oct 2026) :
+  // 100 % des lignes facturées portent le statut COMPLÉTÉ — ANNULÉE, SAISIE et
+  // DIMINUTION ne le sont jamais (51 441 lignes du fichier annuel : 48 689
+  // COMPLÉTÉ, 1 812 ANNULÉE, 940 SAISIE, 237 DIMINUTION).
+  statuts_facturables: ['COMPLETE'],
+  statuts_exclus: ['ANNULEE', 'SAISIE', 'DIMINUTION'],
+  renouvellement_par_ligne: true,
+  multiplication_quantite: ['CELL'],
 };

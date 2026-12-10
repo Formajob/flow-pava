@@ -31,8 +31,20 @@ export function detecterFeuille(
   nom: string,
   colonnes: string[],
   echantillon: Record<string, unknown>[] = [],
+  /** Nom du FICHIER : un classeur « Prime PAV » n'est jamais une facture,
+   *  même quand ses feuilles s'appellent AJOUT / Data Renouvellement (elles
+   *  reprennent les lignes de la facture du mois → double facturation). */
+  nomFichier = '',
 ): FeuilleDetectee {
   const n = norm(nom);
+  const fichier = norm(nomFichier);
+  const fichierPrime = /prime\s*pav/.test(fichier) || fichier.includes('grille prime');
+  if (fichierPrime) {
+    return {
+      nom, format: 'VL', nature: 'AJOUT', colonnes, ignorer: true,
+      avertissement: 'Fichier « Prime PAV » = grille de prime des vendeurs, pas une facture : feuille ignorée.',
+    };
+  }
   const cols = colonnes.map(norm).join(' | ');
   const ensemble = new Set(colonnes.map(norm));
   const a = (...noms: string[]) => noms.some((x) => ensemble.has(norm(x)));
@@ -63,6 +75,22 @@ export function detecterFeuille(
     return { nature: 'AJOUT', detail: 'aucun indice — hypothèse AJOUT' };
   };
 
+  // ── Documents qui NE SONT PAS des factures ──────────────────────────────
+  // « Prime PAV <mois> » : fichier de rémunération des téléconseillers
+  // (grille de prime, prime par vendeur, non-conformités, litiges, doublons).
+  // Ses feuilles AJOUT / Data Renouvellement contiennent les mêmes lignes que
+  // la facture du mois → les importer reviendrait à facturer deux fois.
+  // Règle métier : ce document est une GRILLE de prime, jamais une facture.
+  const docPrime = /prime\s*pav/.test(n) || n.includes('grille prime') || n.includes('prime cc pav');
+  if (docPrime) {
+    return {
+      nom, format: 'VL', nature: 'AJOUT', colonnes, ignorer: true,
+      avertissement: 'Document « Prime PAV » (grille de prime des vendeurs, pas une facture) : ignoré.',
+    };
+  }
+  if (n.includes('grille prime') || n.includes('prime cc')) {
+    return { nom, format: 'VL', nature: 'AJOUT', colonnes, ignorer: true, avertissement: 'Grille de prime : référence RH, jamais des lignes facturables.' };
+  }
   if (n.includes('price plan') || n.includes('priceplan')) {
     return { nom, format: 'VL', nature: 'AJOUT', colonnes, ignorer: true, avertissement: 'Price Plan : sert au recalcul, jamais source de lignes.' };
   }
@@ -75,6 +103,11 @@ export function detecterFeuille(
   }
   if (n.includes('commande non facturee')) {
     return { nom, format: 'VL', nature: 'NON_FACTUREE', colonnes };
+  }
+  // Annexes du document Prime (contrôles qualité / litiges) : jamais facturables.
+  if (n.includes('non conformit') || n.includes('crois') || n.includes('litige') ||
+      n.includes('doublon renouvel') || n.includes('data gestion')) {
+    return { nom, format: 'VL', nature: 'AJOUT', colonnes, ignorer: true, avertissement: 'Annexe de contrôle (qualité / litiges) : non facturable.' };
   }
   if (n.includes('saca')) {
     return { nom, format: 'VL', nature: 'SACA', colonnes };
@@ -104,7 +137,11 @@ export function detecterFeuille(
 
 const FAMILLES = ['CAB', 'CELL', 'NUM', 'REDO', 'TIPN', 'TPC', 'WIFIPRO'];
 const GROUPES_ACJ: Record<string, string> = {
-  INT_CAB: 'CAB', TPC_ACCES: 'TPC', TSF_ACCES: 'CELL', TIPN_ACCES: 'TIPN', ACCES_WIFI: 'WIFIPRO', TSF_INT_REDOND: 'REDO',
+  INT_CAB: 'CAB', TPC_ACCES: 'TPC', TSF_ACCES: 'CELL', TIPN_ACCES: 'TIPN',
+  ACCES_WIFI: 'WIFIPRO', TSF_INT_REDOND: 'REDO',
+  // BASE = service TV / NUM (80 lignes du fichier annuel) — sans ce mapping,
+  // ces lignes tombaient en « AUTRE » et n'étaient pas chiffrées.
+  BASE: 'NUM',
 };
 
 /**
@@ -124,7 +161,7 @@ export function familleDepuisCode(code: string, officielle = ''): string {
   if (c.includes('SIM') || c.includes('TMO') || c.includes('CELL')) return 'CELL';
   if (c.includes('WIFI') || c.includes('PAWML') || c.includes('PAWPL')) return 'WIFIPRO';
   if (c.includes('GRED') || c.includes('REDO')) return 'REDO';
-  if (c.includes('BANA') || c.includes('NUM')) return 'NUM';
+  if (c.includes('BANA') || c.includes('NUM') || c === 'BASE') return 'NUM';
   return FAMILLES.includes(c) ? c : 'AUTRE';
 }
 
@@ -135,6 +172,26 @@ export function sourceDepuisCode(code: string): string {
   if (c === '7') return '07';
   const texte: Record<string, string> = { GE: '45', TMA: '43', RETA: '41', SACA: '07' };
   return texte[c.toUpperCase()] || c || '43';
+}
+
+/**
+ * Statut normalisé : 'COMPLETE' | 'ANNULEE' | 'SAISIE' | 'DIMINUTION' | '' (inconnu).
+ * Insensible aux accents et à la casse ; « COMPLETEE » (VL) et « COMPLÉTÉ » (ACJ)
+ * donnent tous deux COMPLETE.
+ */
+export function normaliserStatut(brut: string): string {
+  const s = (brut || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '') // accents
+    .toUpperCase()
+    .replace(/\s+/g, '')
+    .trim();
+  if (!s) return '';
+  if (s === 'COMPLETE' || s === 'COMPLETEE' || s === 'COMPLETEES' || s === 'COMPLETES') return 'COMPLETE';
+  if (s.startsWith('ANNULE')) return 'ANNULEE';
+  if (s.startsWith('SAISIE')) return 'SAISIE';
+  if (s.startsWith('DIMINUTION')) return 'DIMINUTION';
+  return s; // statut inconnu : conservé tel quel (signale, jamais facturé par défaut)
 }
 
 /** Marque les lignes de total (sans client ni date, seulement un montant). */
@@ -183,7 +240,10 @@ export function normaliserLigne(brute: Record<string, unknown>, feuille: Feuille
   };
 
   const acj = feuille.format === 'ACJ';
-  const noCli = str(get('NO_CLI', 'No Client', 'NO_CLIENT', 'NUM_CLI'));
+  // Les exports ACJ renvoient un NOMBRE (46066721) : String() donnait
+  // « 46066721.0 », ce qui cassait les rapprochements par compte et la
+  // validation R13 (« numéro client non numérique »).
+  const noCli = str(get('NO_CLI', 'No Client', 'NO_CLIENT', 'NUM_CLI')).replace(/\.0+$/, '');
   const dateCompl = dateIso(get('DT_COMPL_COM', 'Date Complétée', 'Date Completée', 'DT_COMPL', 'DATE_COMPL', 'COMPL_D', 'COMPL_DT'));
   const paiement = num(get('PAIEMENT_PAV', 'Paiement PAV', 'PAIEMENT', 'MT_PAV', 'MONTANT'));
 
@@ -196,6 +256,11 @@ export function normaliserLigne(brute: Record<string, unknown>, feuille: Feuille
   const famille = familleDepuisCode(codeService, acj ? str(get('Groupe Service')) : str(get('SOUS_FAMILLE_AFF', 'FAMILLE_AFF', 'FAMILLE', 'SOUS_FAMILLE')));
   const qty = num(get('QT_SERV_COM_COMPL', 'Quantite Services', 'QT_SERV_COM', 'QT_SERV', 'QUANTITE', 'QTE')) ?? 1;
   const typeCmd = str(get('TYPE_COMMANDE_COR', 'Type Commande', 'TYPE_COMMANDE', 'COMMANDES', 'TYPE_CMD'));
+  // Statut de la commande — RF-01 : seules les commandes COMPLÉTÉ/COMPLETEE
+  // sont facturées. VL écrit « COMPLETEE » (sans accent), ACJ « COMPLÉTÉ »
+  // (avec accent). On normalise (sans accent, sans double E, majuscules)
+  // pour que les deux tombent sur la même valeur : COMPLETE.
+  const statutBrut = str(get('STAT_COM', 'Statut Commande Acj', 'STATUT_COMMANDE', 'STATUT'));
   // Feuille mixte (export brut AJOUT + RENO dans la même feuille) : la nature
   // de la ligne suit sa colonne type de commande quand elle est renseignée.
   const natureLigne: Nature = /RENOUVEL|NOUVELLE|RENO\b/i.test(typeCmd) ? 'RENO'
@@ -223,11 +288,15 @@ export function normaliserLigne(brute: Record<string, unknown>, feuille: Feuille
     tp_com_ci: str(get('TP_COM_CI', 'TP_COM')),
     raison: str(get('DESC_RSN_COM', 'Raison Du Débranchement', 'RSN_COM', 'DESC_RSN')),
     paiement_pav: paiement,
+    statut: normaliserStatut(statutBrut),
     ligne_total: estLigneTotal(noCli, dateCompl, paiement),
     ligne_id: '',
     no_serv: str(get('NO_SERV', 'NUM_SERV')),
     type_cmd: typeCmd,
-    // ACJ : pas de forfait ni d'engagement → Internet et TPC en ajout ne sont pas contrôlables
+    // ACJ (export « Liste CMD ») : AUCUNE colonne prix, puissance ni engagement
+    // (35 lignes INT_CAB d'ajout en octobre, sans puissance). Internet et TPC
+    // en ajout ne sont donc pas chiffrables automatiquement : R15 les signale
+    // et l'utilisateur saisit le prix constaté sur la facture.
     verifiable: !(acj && natureLigne === 'AJOUT' && (famille === 'CAB' || famille === 'TPC')),
     ancienne: false,
   };
@@ -260,6 +329,8 @@ export function ligneDepuisRow(r: PavaRow, id: string, montantCalcule: number | 
     source: r.src_code,
     puissance: r.puissance,
     quantite: r.qty,
+    // RF-01 : le statut accompagne la ligne jusqu'à la base (contrôle R14).
+    statut: r.statut || '',
     montantOrigine: r.paiement_pav,
     montantCalcule,
     feuille: r.feuille,

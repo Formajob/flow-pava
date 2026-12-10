@@ -52,8 +52,15 @@ function globale(regle: string, periode: string, suffixe: string, raison: string
 
 const SUPPRIMER: FixAction = { type: 'supprimer' };
 
-/** R01 — TPC renouvellement unique : max 1 ligne TPC par no_cli et par période. */
-export function r01(rows: PavaRow[], _params: PavaParams): Anomaly[] {
+/**
+ * R01 — Plusieurs lignes TPC pour le même compte dans le mois.
+ *
+ * Ce n'est plus une erreur automatique : les factures réelles facturent bien
+ * ces lignes (septembre : 6 comptes à deux lignes TPC, 2 × 65 $ ; octobre :
+ * 2 comptes). C'est donc une ALERTE de contrôle (impact 0, pas de suppression
+ * proposée) tant qu'une décision métier n'a pas été prise.
+ */
+export function r01(rows: PavaRow[], params: PavaParams): Anomaly[] {
   const out: Anomaly[] = [];
   const parCompte = new Map<string, PavaRow[]>();
   for (const r of rows) {
@@ -66,9 +73,11 @@ export function r01(rows: PavaRow[], _params: PavaParams): Anomaly[] {
   for (const [, arr] of parCompte) {
     if (arr.length < 2) continue;
     for (const r of arr.slice(1)) {
-      out.push(base(r, 'R01', 'TPC en double',
-        `Compte ${r.no_cli} : ${arr.length} lignes TPC en renouvellement sur ${r.periode} (1re : ${arr[0].feuille} ligne ${arr[0].ligne_excel}). Max 1 ligne par compte.`,
-        'Retirer la ligne en trop (avoir 65 $).', -65, 'REGLE', SUPPRIMER));
+      out.push(base(r, 'R01', 'TPC en double (contrôle)',
+        `Compte ${r.no_cli} : ${arr.length} lignes TPC en renouvellement sur ${r.periode} (1re : ${arr[0].feuille} ligne ${arr[0].ligne_excel}). ` +
+        `Les factures précédentes facturent ces lignes (août/septembre : 6 comptes à 2 × 65 $).`,
+        'Contrôler si le 2e TPC correspond à une vraie 2e ligne, sinon avoir.',
+        0, 'A_VALIDER'));
     }
   }
   return out;
@@ -134,25 +143,41 @@ export function r04(rows: PavaRow[], _params: PavaParams): Anomaly[] {
   return out;
 }
 
-/** La ligne a-t-elle une quantité > 1 payée moins que prix × quantité ? */
-function quantiteSousPayee(r: PavaRow, params: PavaParams): number | null {
+/**
+ * Écart lié à la QUANTITÉ sur une ligne multi-unités.
+ *
+ * Règle rétablie : seules les familles de `multiplication_quantite` (CELL)
+ * sont facturées prix × quantité ; partout ailleurs le forfait est par ligne.
+ * Trois cas sont donc signalés :
+ *  · multiplication attendue mais payée moins  → sous-facturé (à réclamer) ;
+ *  · forfait par ligne mais payé plus          → SUR-facturé (avoir à faire) ;
+ *    c'est exactement le bug de l'application (65 × qté, 100 × qté…), qui
+ *    gonflait la facture de 86 970 $ sur les seuls renouvellements de novembre.
+ */
+function ecartQuantite(r: PavaRow, params: PavaParams): { attendu: number; ecart: number; motif: string } | null {
   if (r.ligne_total || (r.qty || 1) <= 1 || r.paiement_pav === null) return null;
   const attendu = montantAttendu(r, params);
-  if (attendu === null || r.paiement_pav >= attendu) return null;
-  return attendu;
+  if (attendu === null || Math.abs(r.paiement_pav - attendu) < 0.005) return null;
+  const ecart = attendu - r.paiement_pav;
+  const motif = ecart < 0 ? 'Quantité sur-facturée' : 'Quantité sous-facturée';
+  return { attendu, ecart, motif };
 }
 
-/** R05 — Quantité × prix. */
+/** R05 — Quantité : prix × quantité seulement pour les familles qui multiplient. */
 export function r05(rows: PavaRow[], params: PavaParams): Anomaly[] {
   const out: Anomaly[] = [];
+  const multiplie = params.multiplication_quantite ?? ['CELL'];
   for (const r of rows) {
-    const attendu = quantiteSousPayee(r, params);
-    if (attendu === null) continue;
-    const ecart = attendu - (r.paiement_pav ?? 0);
-    const conf = r.nature === 'AJOUT' ? 'PROBABLE' : 'A_VALIDER';
-    out.push(base(r, 'R05', 'Quantité sous-facturée',
-      `Quantité ${r.qty} payée ${r.paiement_pav} $ au lieu de ${attendu} $ (prix × quantité). Écart ${ecart} $.`,
-      'Facturer à l’unité (complément).', ecart, conf, { type: 'montant', valeur: attendu }));
+    const e = ecartQuantite(r, params);
+    if (!e) continue;
+    const conf: Anomaly['confiance'] = e.ecart > 0 && r.nature === 'AJOUT' ? 'PROBABLE' : 'REGLE';
+    const explication = e.ecart < 0
+      ? `Quantité ${r.qty} payée ${r.paiement_pav} $ au lieu de ${e.attendu} $ : la quantité ne devrait pas multiplier ` +
+        `(seule la famille ${multiplie.join('/')} multiplie). Écart ${e.ecart} $ (sur-facturation).`
+      : `Quantité ${r.qty} payée ${r.paiement_pav} $ au lieu de ${e.attendu} $ (prix × quantité). Écart +${e.ecart} $.`;
+    out.push(base(r, 'R05', e.motif, explication,
+      e.ecart < 0 ? 'Refacturer au forfait par ligne (avoir à émettre).' : 'Facturer à l’unité (complément).',
+      e.ecart, conf, { type: 'montant', valeur: e.attendu }));
   }
   return out;
 }
@@ -162,7 +187,7 @@ export function r06(rows: PavaRow[], params: PavaParams): Anomaly[] {
   const out: Anomaly[] = [];
   for (const r of rows) {
     if (r.ligne_total || r.paiement_pav === null || r.ancienne) continue;
-    if (quantiteSousPayee(r, params) !== null) continue;
+    if (ecartQuantite(r, params) !== null) continue;
     const attendu = montantAttendu(r, params);
     if (attendu === null || r.paiement_pav === attendu) continue;
     const ecart = attendu - r.paiement_pav;
@@ -284,6 +309,49 @@ export function r13(rows: PavaRow[], _params: PavaParams): Anomaly[] {
   return out;
 }
 
+/**
+ * R14 — RF-01 : seules les commandes COMPLÉTÉ sont facturées.
+ * Les anciennes factures le confirment à 100 % (aucune ligne ANNULÉE, SAISIE
+ * ou DIMINUTION n'y figure) et le fichier annuel compte 2 989 lignes dans ces
+ * trois statuts. Sur une facture de novembre, cela représentait 65 640 $ de
+ * commandes encore en SAISIE et 8 510 $ d'ANNULÉE facturés à tort.
+ */
+export function r14(rows: PavaRow[], params: PavaParams): Anomaly[] {
+  const out: Anomaly[] = [];
+  const exclus = params.statuts_exclus ?? ['ANNULEE', 'SAISIE', 'DIMINUTION'];
+  for (const r of rows) {
+    const st = (r.statut || '').toUpperCase();
+    if (!st || !exclus.includes(st)) continue;
+    const montant = r.paiement_pav ?? montantAttendu(r, params) ?? 0;
+    const libelle = st === 'ANNULEE' ? 'Commande annulée' : st === 'SAISIE' ? 'Commande en saisie (non complétée)' : 'Diminution';
+    out.push(base(r, 'R14', libelle,
+      `Statut « ${r.statut} » : cette commande n'est pas facturable (seul COMPLÉTÉ l'est). Montant en jeu ${montant} $.`,
+      'Retirer la ligne de la facture (avoir).', -Math.abs(montant), 'REGLE', SUPPRIMER));
+  }
+  return out;
+}
+
+/**
+ * R15 — Lignes non chiffrables (export ACJ) : Internet d'ajout sans puissance,
+ * TPC d'ajout sans engagement. Les anciennes factures les facturent quand même
+ * (29 lignes CAB et 15 unités TPC en octobre) → à chiffrer à la main, jamais à 0.
+ */
+export function r15(rows: PavaRow[], params: PavaParams): Anomaly[] {
+  const out: Anomaly[] = [];
+  for (const r of rows) {
+    if (r.ligne_total || r.verifiable || r.ancienne) continue;
+    if (r.famille !== 'CAB' && r.famille !== 'TPC') continue;
+    if (montantAttendu(r, params) !== null) continue;
+    out.push(base(r, 'R15', 'Ajout non chiffrable',
+      r.famille === 'CAB'
+        ? `Internet en ajout sans puissance renseignée (${r.code_service || '—'}) : prix impossible à déterminer depuis la ligne.`
+        : `TPC en ajout sans engagement renseigné (${r.code_service || '—'}) : prix impossible à déterminer (100 $ ou 150 $).`,
+      'Renseigner la puissance / l’engagement puis chiffrer la ligne (ne jamais la facturer 0 $).',
+      0, 'A_VALIDER'));
+  }
+  return out;
+}
+
 /** Lance toutes les règles. */
 export function runAllRules(rows: PavaRow[], params: PavaParams, opts: { historique?: PavaRow[]; com?: PavaRow[]; synthese?: { quantite: number | null; montant: number | null } } = {}): Anomaly[] {
   const lignes = rows.filter((r) => !r.ligne_total);
@@ -301,5 +369,7 @@ export function runAllRules(rows: PavaRow[], params: PavaParams, opts: { histori
     ...r11(lignes, params),
     ...r12(lignes, params, opts.synthese),
     ...r13(lignes, params),
+    ...r14(lignes, params),
+    ...r15(lignes, params),
   ];
 }

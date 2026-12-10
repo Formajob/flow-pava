@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { getSupabase } from '@/lib/supabase';
 import { dbToCommande } from '@/lib/pava/db-map';
 import { msgDb } from '@/lib/pava/guard';
-import { DEFAULT_PARAMS, type PavaParams } from '@/lib/pava/types';
+import { fusionnerParams, type PavaParams } from '@/lib/pava/types';
 
 /**
  * GET /api/pava/state — état LÉGER pour le store client :
@@ -82,7 +82,7 @@ export async function GET() {
       .is('commande_id', null)
       .limit(1);
     if (paramsErr) throw new Error(paramsErr.message);
-    const params = (paramsRows?.[0]?.params as PavaParams) || DEFAULT_PARAMS;
+    const params = fusionnerParams(paramsRows?.[0]?.params as Partial<PavaParams>);
 
     return NextResponse.json({ commandes, params });
   } catch (e) {

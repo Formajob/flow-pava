@@ -132,7 +132,7 @@ const DB_MODE = /^https?:\/\//.test(process.env.NEXT_PUBLIC_SUPABASE_URL || '');
 export const EST_MODE_DB = DB_MODE;
 
 export const DEFAULT_RULES = {
-  internet: { '15': 150, '100': 200, '200': 250, '400': 300, '500': 300, 'Giga': 300 },
+  internet: { '15': 150, '50': 200, '100': 200, '200': 250, '400': 300, '500': 300, 'Giga': 300 },
   tpc: { '36': 100, '60': 150, '12': 100, '24': 100, 'sans': 100 },
   tmo: 150, tv: 100, tipn: 100, renouvellement: 65, wifipro: 50, redo: 40,
   sources: { '43': true, '45': true, '41': true, '07': true },

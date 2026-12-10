@@ -16,7 +16,7 @@ git status
 git add .
 
 # ── 4. Commit ─────────────────────────────────────────────────────────
-git commit -m "r12 : import en lots de 400 lignes (fin du 413 Vercel) + reprise sans doublon (cle_import) + progression %"
+git commit -m "r13 : fichier Prime ignore (grille, pas une facture) + statuts facturables + 65 par ligne + CELL x qte + R14/R15 + recalcul des totaux"
 #     ⚠️  AVANT de pousser, exécuter la migration supabase/migrations/006_cle_import.sql
 #         (Dashboard Supabase → SQL Editor → coller le contenu → Run)
 
@@ -30,7 +30,7 @@ git push origin main
 # ═══════════════════════════════════════════════════════════════════
 # git init
 # git add .
-# git commit -m "Flow PAVA r12"
+# git commit -m "Flow PAVA r13"
 # git branch -M main
 # git remote add origin https://github.com/VOTRE-COMPTE/flow-pava.git
 # git push -u origin main

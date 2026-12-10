@@ -98,7 +98,7 @@ export default function ImportationPage() {
         const colonnes = entetes;
         // Échantillon de lignes : la détection par contenu (feuille renommée)
         // s'appuie sur les colonnes ET les valeurs.
-        const detectee = detecterFeuille(nomFeuille, colonnes, rows.slice(0, 50));
+        const detectee = detecterFeuille(nomFeuille, colonnes, rows.slice(0, 50), f.name);
         // Feuilles de référence (Price Plan, synthèse, COM, inconnues) : jamais
         // des lignes facturables → décochées et verrouillées à l'import.
         const coche = !detectee.ignorer;
@@ -136,6 +136,28 @@ export default function ImportationPage() {
     return { dedans, dehors, inconnu };
   }, [pending, snap.mois]);
 
+  /** RF-01 — lignes présentes dans le fichier mais NON facturables
+   *  (annulées, encore en saisie, diminutions). Elles sont écartées à
+   *  l'import : les anciennes factures ne les contiennent jamais. */
+  const nonFacturables = useMemo(() => {
+    if (!pending) return { total: 0, parStatut: {} as Record<string, number> };
+    const parStatut: Record<string, number> = {};
+    let total = 0;
+    const exclus = snap.params.statuts_exclus ?? ['ANNULEE', 'SAISIE', 'DIMINUTION'];
+    for (const f of pending.feuilles) {
+      if (f.detectee.ignorer || !f.coche) continue;
+      for (const row of f.rows) {
+        const n = normaliserLigne(row, f.detectee, 0, snap.mois);
+        if (n.ligne_total || !n.statut) continue;
+        if (!exclus.includes(n.statut)) continue;
+        // (le filtre mensuel s'applique après : on compte ici toutes les lignes du fichier)
+        parStatut[n.statut] = (parStatut[n.statut] || 0) + 1;
+        total++;
+      }
+    }
+    return { total, parStatut };
+  }, [pending, snap.mois, snap.params.statuts_exclus]);
+
   const nbImport = pending
     ? (filtreMois && snap.mois && comptesMois
         ? comptesMois.dedans + comptesMois.inconnu
@@ -151,6 +173,8 @@ export default function ImportationPage() {
     const feuilles: string[] = [];
     const ignorees: string[] = [];
     let horsMois = 0;
+    let ecartesStatut = 0;
+    const parStatutEcart: Record<string, number> = {};
     let compteur = snap.lignes.length + 1;
 
     for (const f of pending.feuilles) {
@@ -163,6 +187,15 @@ export default function ImportationPage() {
       for (let i = 0; i < f.rows.length; i++) {
         const norm = normaliserLigne(f.rows[i], f.detectee, f.ligneDepart + i, snap.mois);
         if (norm.ligne_total) continue;
+        // RF-01 : seules les commandes COMPLÉTÉ sont facturées. Les lignes
+        // annulées / en saisie / en diminution sont écartées (jamais importées
+        // dans la facture) et comptées dans le compte rendu d'import.
+        const exclus = snap.params.statuts_exclus ?? ['ANNULEE', 'SAISIE', 'DIMINUTION'];
+        if (norm.statut && exclus.includes(norm.statut)) {
+          ecartesStatut++;
+          parStatutEcart[norm.statut] = (parStatutEcart[norm.statut] || 0) + 1;
+          continue;
+        }
         // Filtre mensuel : un export annuel importé dans une commande mensuelle
         // ne garde que les lignes complétées ce mois-là (sans date : conservées).
         if (filtreMois && snap.mois && norm.mois_compl && norm.mois_compl !== snap.mois) { horsMois++; continue; }
@@ -202,7 +235,16 @@ export default function ImportationPage() {
     setChargement(false);
     setPending(null);
     if (ok) {
-      setMessage(`${nouvelles.length} lignes importées et enregistrées.${horsMois ? ` ${horsMois.toLocaleString('fr-FR')} ligne(s) hors mois ${snap.mois} ignorée(s).` : ''}${ignorees.length ? ` Feuilles de référence ignorées : ${ignorees.join(', ')}.` : ''} Passez à l’Analyse.`);
+      const detailStatuts = Object.entries(parStatutEcart)
+        .map(([s2, n2]) => `${n2.toLocaleString('fr-FR')} ${s2.toLowerCase()}`)
+        .join(', ');
+      setMessage(
+        `${nouvelles.length} lignes importées et enregistrées.` +
+        (ecartesStatut ? ` Écartées car non facturables (${detailStatuts}) : seul le statut COMPLÉTÉ est facturé.` : '') +
+        (horsMois ? ` ${horsMois.toLocaleString('fr-FR')} ligne(s) hors mois ${snap.mois} ignorée(s).` : '') +
+        (ignorees.length ? ` Feuilles ignorées : ${ignorees.join(', ')}.` : '') +
+        ' Passez à l’Analyse.'
+      );
     } else {
       setMessage(snap.erreur || 'Enregistrement impossible — réessayez.');
     }
@@ -381,6 +423,15 @@ export default function ImportationPage() {
                 </label>
               ))}
             </div>
+            {nonFacturables.total > 0 && (
+              <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start', fontSize: 13, padding: '8px 10px', borderRadius: 10, background: 'rgba(220,38,38,.06)', border: '1px solid rgba(220,38,38,.25)', marginTop: 8 }}>
+                <span style={{ flex: 1 }}>
+                  <b>{nonFacturables.total.toLocaleString('fr-FR')} ligne(s) écartée(s) automatiquement</b> — elles ne sont pas facturables
+                  ({Object.entries(nonFacturables.parStatut).map(([st, n]) => `${n.toLocaleString('fr-FR')} ${st.toLowerCase()}`).join(', ')}).
+                  Seul le statut <b>COMPLÉTÉ</b> est facturé, comme sur les factures d’avril à octobre.
+                </span>
+              </div>
+            )}
             {snap.mois && comptesMois && comptesMois.dehors > 0 && (
               <label style={{ display: 'flex', gap: 10, alignItems: 'center', fontSize: 13, padding: '8px 10px', borderRadius: 10, background: 'rgba(217,119,6,.06)', border: '1px solid var(--g-line, #e4e8f1)', cursor: 'pointer', marginTop: 8 }}>
                 <input type="checkbox" checked={filtreMois} onChange={(e) => setFiltreMois(e.target.checked)} />

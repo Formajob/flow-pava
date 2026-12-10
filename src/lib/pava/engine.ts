@@ -77,6 +77,7 @@ export function historiqueVersRows(
     ligne_id: '',
     no_serv: '',
     type_cmd: '',
+    statut: 'COMPLETE', // historique = renouvellements réellement facturés
     verifiable: true,
     ancienne: true,
   }));
@@ -118,6 +119,9 @@ export function depuisDemo(lignes: Array<Record<string, unknown>>, periode: stri
       ligne_id: String(l.id || ''),
       no_serv: m?.no_serv || '',
       type_cmd: m?.type_cmd || '',
+      // Statut capté à l'import (r13). Les imports antérieurs ne l'ont pas :
+      // la ligne est alors marquée « inconnu » et R14 ne la signale pas à tort.
+      statut: String(l.statut || ''),
       // ACJ : Internet / TPC en ajout non contrôlables (pas de forfait ni d'engagement)
       verifiable: !(m?.format === 'ACJ' && cat === 'AJOUT' && (famille === 'CAB' || famille === 'TPC')),
       ancienne: !m,
